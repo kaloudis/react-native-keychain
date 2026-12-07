@@ -33,8 +33,11 @@ export type BaseOptions = {
   service?: string;
   /** The server name to associate with the keychain item. */
   server?: string;
-  /** Whether to synchronize the keychain item to iCloud.
+  /** Whether to synchronize the keychain item to iCloud. Omitted and `false`
+   * select non-synchronizable items; `true` selects synchronizable items.
+   * Use the same value when storing, reading, checking, and resetting an item.
    * @platform iOS
+   * @default false
    */
   cloudSync?: boolean;
   /** The access group to share keychain items between apps.
@@ -58,7 +61,7 @@ export type SetOptions = {
    * @default 'Best available storage'
    */
   storage?: STORAGE_TYPE;
-  /** Authentication prompt details or a title string.
+  /** Authentication prompt details.
    * @default
    * ```json
    * {
@@ -73,9 +76,14 @@ export type SetOptions = {
   AccessControlOption;
 
 export type GetOptions = {
-  /** The access control policy to use for the keychain item. */
+  /** The access control policy to use for the keychain item.
+   * On Android, omitted options reuse the policy saved with the credentials.
+   * An explicit policy can narrow, but cannot broaden, the saved policy.
+   * Older entries without a saved policy allow strong biometrics or device
+   * credentials on Android 11+, and strong biometrics on earlier versions.
+   */
   accessControl?: ACCESS_CONTROL;
-  /** Authentication prompt details or a title string.
+  /** Authentication prompt details.
    * @default
    * ```json
    * {
@@ -94,6 +102,25 @@ export type GetAllOptions = {
    * @platform iOS
    */
   skipUIAuth?: boolean;
+};
+
+/** Options for listing internet credential servers without reading passwords. */
+export type GetAllInternetCredentialServersOptions = Pick<
+  BaseOptions,
+  'cloudSync' | 'accessGroup'
+> & {
+  /** Skip items that would require authentication rather than displaying UI.
+   * @platform iOS, visionOS
+   * @default true
+   */
+  skipUIAuth?: boolean;
+  /** Include older Android records whose credential kind was not recorded.
+   * These may also contain generic password services. Re-saving an entry with
+   * setInternetCredentials identifies it for future listings.
+   * @platform Android
+   * @default false
+   */
+  includeLegacy?: boolean;
 };
 
 export type AccessControlOption = {
@@ -116,7 +143,7 @@ export type Result = {
   /** The service name associated with the keychain item. */
   service: string;
   /** The storage type used for the keychain item. */
-  storage: STORAGE_TYPE;
+  storage: STORAGE_TYPE | 'keychain';
 };
 
 /**
@@ -129,6 +156,10 @@ export type UserCredentials = {
   password: string;
 } & Result;
 
+/** Internet credentials use `server` on iOS and `service` on Android. */
+export type InternetCredentials = Omit<UserCredentials, 'service'> &
+  ({ server: string; service?: string } | { service: string; server?: string });
+
 /**
  * Shared web credentials returned by keychain functions.
  * @platform iOS
@@ -136,4 +167,4 @@ export type UserCredentials = {
 export type SharedWebCredentials = {
   /** The server associated with the keychain item. */
   server: string;
-} & UserCredentials;
+} & Omit<UserCredentials, 'service'>;

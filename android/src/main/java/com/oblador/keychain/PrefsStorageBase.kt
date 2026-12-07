@@ -5,17 +5,33 @@ import com.oblador.keychain.cipherStorage.CipherStorage.CipherResult
 import com.oblador.keychain.cipherStorage.CipherStorage.EncryptionResult
 
 interface PrefsStorageBase {
+  data class KeyReference(@param:KnownCiphers val cipherStorageName: String, val keyAlias: String?)
+
   class ResultSet(
     @JvmField @field:KnownCiphers @param:KnownCiphers val cipherStorageName: String,
     usernameBytes: ByteArray?,
     passwordBytes: ByteArray?,
+    val authenticators: Int? = null,
+    val keyAlias: String? = null,
   ) : CipherResult<ByteArray?>(usernameBytes, passwordBytes)
 
   fun getEncryptedEntry(service: String): ResultSet?
 
+  fun getKeyReference(service: String): KeyReference?
+
+  fun getAllServices(): Set<String>
+
+  fun getInternetServers(includeLegacy: Boolean): Set<String>
+
   fun removeEntry(service: String)
 
-  fun storeEncryptedEntry(service: String, encryptionResult: EncryptionResult)
+  fun storeEncryptedEntry(
+    service: String,
+    encryptionResult: EncryptionResult,
+    authenticators: Int? = null,
+    credentialKind: String? = null,
+    keyAlias: String? = null,
+  )
 
   /**
    * List all types of cipher which are involved in en/decryption of the data stored herein.

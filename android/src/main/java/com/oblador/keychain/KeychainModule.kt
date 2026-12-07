@@ -4,6 +4,7 @@ import android.os.Build
 import android.text.TextUtils
 import android.util.Log
 import androidx.annotation.StringDef
+import androidx.annotation.VisibleForTesting
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt.PromptInfo
 import com.facebook.react.bridge.Arguments
@@ -15,7 +16,7 @@ import com.facebook.react.module.annotations.ReactModule
 import com.oblador.keychain.cipherStorage.CipherCache
 import com.oblador.keychain.cipherStorage.CipherStorage
 import com.oblador.keychain.cipherStorage.CipherStorage.DecryptionResult
-import com.oblador.keychain.cipherStorage.CipherStorageBase
+import com.oblador.keychain.cipherStorage.CipherStorage.KeyForWrite
 import com.oblador.keychain.cipherStorage.CipherStorageKeystoreAesCbc
 import com.oblador.keychain.cipherStorage.CipherStorageKeystoreAesGcm
 import com.oblador.keychain.cipherStorage.CipherStorageKeystoreRsaEcb
@@ -29,6 +30,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -186,7 +188,8 @@ class KeychainModule(reactContext: ReactApplicationContext) :
     username: String,
     password: String,
     options: ReadableMap?,
-    promise: Promise
+    promise: Promise,
+    credentialKind: String = CredentialMetadata.GENERIC
   ) {
     coroutineScope.launch {
       mutex.withLock {
@@ -196,17 +199,17 @@ class KeychainModule(reactContext: ReactApplicationContext) :
           val storage = getSelectedStorage(options)
           throwIfInsufficientLevel(storage, level)
           val accessControl = getAccessControlOrDefault(options)
-          val usePasscode = getUsePasscode(accessControl) && isPasscodeAvailable
-          val useBiometry =
-            getUseBiometry(accessControl) && (isFingerprintAuthAvailable || isFaceAuthAvailable || isIrisAuthAvailable)
-          val promptInfo = getPromptInfo(options, usePasscode, useBiometry)
-          val result =
-            encryptToResult(alias, storage, username, password, level, promptInfo)
-          prefsStorage.storeEncryptedEntry(alias, result)
+          val authenticators = AuthenticationPolicy.forWrite(
+            accessControl, storage.isAuthSupported(), Build.VERSION.SDK_INT
+          )
+          val promptInfo = getPromptInfo(options, authenticators)
+          storeCredentials(alias, storage, username, password, level, promptInfo, authenticators, credentialKind)
           val results = Arguments.createMap()
           results.putString(Maps.SERVICE, alias)
           results.putString(Maps.STORAGE, storage.getCipherStorageName())
           promise.resolve(results)
+        } catch (e: KeyStoreAccessException) {
+          promise.reject(Errors.E_STORAGE_ACCESS_ERROR, e)
         } catch (e: EmptyParameterException) {
           Log.e(KEYCHAIN_MODULE, e.message, e)
           promise.reject(Errors.E_INVALID_PARAMETERS, e)
@@ -219,6 +222,78 @@ class KeychainModule(reactContext: ReactApplicationContext) :
         }
       }
     }
+  }
+
+  private suspend fun storeCredentials(
+    service: String,
+    storage: CipherStorage,
+    username: String,
+    password: String,
+    level: SecurityLevel,
+    promptInfo: PromptInfo,
+    authenticators: Int?,
+    credentialKind: String,
+  ) {
+    val previous = prefsStorage.getKeyReference(service)
+    val existingAlias = previous?.keyAlias ?: service
+    var key = storage.selectKeyForWrite(existingAlias, previous?.cipherStorageName, level)
+    suspend fun encrypt(selected: KeyForWrite): CipherStorage.EncryptionResult {
+      try {
+        return encryptToResult(selected, storage, username, password, level, promptInfo)
+      } catch (e: Throwable) {
+        if (selected.generated) storage.discardKey(selected.alias)
+        throw e
+      }
+    }
+
+    val result = try {
+      encrypt(key)
+    } catch (e: KeychainException) {
+      // Some providers report permanent invalidation only when the cipher first uses the key.
+      if (key.existing == null || e.errorCode != Errors.E_AUTH_INVALIDATED) throw e
+      key = KeyForWrite.replacement()
+      encrypt(key)
+    }
+
+    val replacing = key.alias != existingAlias
+    val keyAlias = if (replacing) key.alias else previous?.keyAlias
+    try {
+      prefsStorage.storeEncryptedEntry(service, result, authenticators, credentialKind, keyAlias)
+    } catch (e: IOException) {
+      // DataStore aborts the edit on an I/O failure. Cancellation can race with commit.
+      if (key.generated) storage.discardKey(key.alias)
+      throw e
+    }
+    if (replacing && previous != null) {
+      try {
+        removeCredentialKey(service, previous)
+      } catch (e: Exception) {
+        Log.w(KEYCHAIN_MODULE, "Could not remove the previous Keystore key after replacement", e)
+      }
+    }
+  }
+
+  private fun CipherStorage.discardKey(alias: String) {
+    try {
+      removeKey(alias)
+    } catch (e: Exception) {
+      // Cleanup must not mask a failed write or report failure after a successful commit.
+      Log.w(KEYCHAIN_MODULE, "Could not remove unused Keystore key", e)
+    }
+  }
+
+  private fun keyAlias(service: String, entry: PrefsStorageBase.KeyReference): String? =
+    entry.keyAlias ?: service.ifEmpty { getCipherStorageByName(entry.cipherStorageName)?.getDefaultAliasServiceName() }
+
+  private fun removeCredentialKey(service: String, entry: PrefsStorageBase.KeyReference) {
+    val alias = keyAlias(service, entry) ?: return
+    // The empty service and a service named after a cipher's default alias can share a legacy key.
+    if (entry.keyAlias == null && cipherStorageMap.values.any { it.getDefaultAliasServiceName() == alias }) {
+      val otherService = if (service.isEmpty()) alias else ""
+      val other = prefsStorage.getKeyReference(otherService)
+      if (other != null && keyAlias(otherService, other) == alias) return
+    }
+    getCipherStorageByName(entry.cipherStorageName)?.removeKey(alias)
   }
 
   @ReactMethod
@@ -262,19 +337,20 @@ class KeychainModule(reactContext: ReactApplicationContext) :
             return@launch
           }
           val storageName = resultSet.cipherStorageName
-          val accessControl = getAccessControlOrDefault(options)
-          val usePasscode = getUsePasscode(accessControl) && isPasscodeAvailable
-          val useBiometry =
-            getUseBiometry(accessControl) && (isFingerprintAuthAvailable || isFaceAuthAvailable || isIrisAuthAvailable)
-          val promptInfo = getPromptInfo(options, usePasscode, useBiometry)
           val cipher = getCipherStorageByName(storageName)
+            ?: throw KeyStoreAccessException("Unknown cipher storage: $storageName")
+          val authenticators = AuthenticationPolicy.forRead(
+            getAccessControlOrDefault(options), resultSet.authenticators,
+            cipher.isAuthSupported(), Build.VERSION.SDK_INT
+          )
+          val promptInfo = getPromptInfo(options, authenticators)
           val decryptionResult =
-            decryptCredentials(alias, cipher!!, resultSet, promptInfo)
+            decryptToResult(resultSet.keyAlias ?: alias, cipher, resultSet, promptInfo)
           val credentials = Arguments.createMap()
           credentials.putString(Maps.SERVICE, alias)
           credentials.putString(Maps.USERNAME, decryptionResult.username)
           credentials.putString(Maps.PASSWORD, decryptionResult.password)
-          credentials.putString(Maps.STORAGE, cipher?.getCipherStorageName())
+          credentials.putString(Maps.STORAGE, cipher.getCipherStorageName())
           promise.resolve(credentials)
         } catch (e: KeyStoreAccessException) {
           Log.e(KEYCHAIN_MODULE, e.message!!)
@@ -292,30 +368,31 @@ class KeychainModule(reactContext: ReactApplicationContext) :
 
   @ReactMethod
   override fun getAllGenericPasswordServices(options: ReadableMap?, promise: Promise) {
-    try {
-      val services = doGetAllGenericPasswordServices()
-      promise.resolve(Arguments.makeNativeArray<Any>(services.toTypedArray()))
-    } catch (e: KeyStoreAccessException) {
-      promise.reject(Errors.E_STORAGE_ACCESS_ERROR, e)
+    coroutineScope.launch {
+      mutex.withLock {
+        try {
+          promise.resolve(Arguments.makeNativeArray(prefsStorage.getAllServices().toList()))
+        } catch (e: Throwable) {
+          promise.reject(Errors.E_STORAGE_ACCESS_ERROR, e)
+        }
+      }
     }
   }
 
-  @Throws(KeyStoreAccessException::class)
-  private fun doGetAllGenericPasswordServices(): Collection<String> {
-    val cipherNames = prefsStorage.usedCipherNames
-    val ciphers: MutableCollection<CipherStorage?> = ArrayList(cipherNames.size)
-    for (storageName in cipherNames) {
-      val cipherStorage = getCipherStorageByName(storageName!!)
-      ciphers.add(cipherStorage)
-    }
-    val result: MutableSet<String> = HashSet()
-    for (cipher in ciphers) {
-      val aliases = cipher!!.getAllKeys()
-      for (alias in aliases) {
-        result.add(alias)
+  @ReactMethod
+  override fun getAllInternetCredentialServers(options: ReadableMap?, promise: Promise) {
+    coroutineScope.launch {
+      mutex.withLock {
+        try {
+          val includeLegacy = options?.hasKey("includeLegacy") == true &&
+            !options.isNull("includeLegacy") && options.getBoolean("includeLegacy")
+          val servers = prefsStorage.getInternetServers(includeLegacy)
+          promise.resolve(Arguments.makeNativeArray(servers.toList()))
+        } catch (e: Throwable) {
+          promise.reject(Errors.E_STORAGE_ACCESS_ERROR, e)
+        }
       }
     }
-    return result
   }
 
   @ReactMethod
@@ -325,23 +402,21 @@ class KeychainModule(reactContext: ReactApplicationContext) :
   }
 
   private fun resetGenericPassword(alias: String, promise: Promise) {
-    try {
-      // First we clean up the cipher storage (using the cipher storage that was used to store the
-      // entry)
-      val resultSet = prefsStorage.getEncryptedEntry(alias)
-      if (resultSet != null) {
-        val cipherStorage = getCipherStorageByName(resultSet.cipherStorageName)
-        cipherStorage?.removeKey(alias)
+    coroutineScope.launch {
+      mutex.withLock {
+        try {
+          val entry = prefsStorage.getKeyReference(alias)
+          if (entry != null) removeCredentialKey(alias, entry)
+          prefsStorage.removeEntry(alias)
+          promise.resolve(true)
+        } catch (e: KeyStoreAccessException) {
+          Log.e(KEYCHAIN_MODULE, e.message!!)
+          promise.reject(Errors.E_STORAGE_ACCESS_ERROR, e)
+        } catch (fail: Throwable) {
+          Log.e(KEYCHAIN_MODULE, fail.message, fail)
+          promise.reject(Errors.E_INTERNAL_ERROR, fail)
+        }
       }
-      // And then we remove the entry in the shared preferences
-      prefsStorage.removeEntry(alias)
-      promise.resolve(true)
-    } catch (e: KeyStoreAccessException) {
-      Log.e(KEYCHAIN_MODULE, e.message!!)
-      promise.reject(Errors.E_STORAGE_ACCESS_ERROR, e)
-    } catch (fail: Throwable) {
-      Log.e(KEYCHAIN_MODULE, fail.message, fail)
-      promise.reject(Errors.E_INTERNAL_ERROR, fail)
     }
   }
 
@@ -355,8 +430,7 @@ class KeychainModule(reactContext: ReactApplicationContext) :
   override fun hasInternetCredentialsForOptions(options: ReadableMap, promise: Promise) {
     val server = options.getString(Maps.SERVER)
     val alias = getAliasOrDefault(server)
-    val resultSet = prefsStorage.getEncryptedEntry(alias)
-    if (resultSet == null) {
+    if (prefsStorage.getKeyReference(alias) == null) {
       Log.e(KEYCHAIN_MODULE, "No entry found for service: $alias")
       promise.resolve(false)
       return
@@ -367,8 +441,7 @@ class KeychainModule(reactContext: ReactApplicationContext) :
   @ReactMethod
   override fun hasGenericPasswordForOptions(options: ReadableMap?, promise: Promise) {
     val service = getServiceOrDefault(options)
-    val resultSet = prefsStorage.getEncryptedEntry(service)
-    if (resultSet == null) {
+    if (prefsStorage.getKeyReference(service) == null) {
       Log.e(KEYCHAIN_MODULE, "No entry found for service: $service")
       promise.resolve(false)
       return
@@ -384,7 +457,7 @@ class KeychainModule(reactContext: ReactApplicationContext) :
     options: ReadableMap?,
     promise: Promise
   ) {
-    setGenericPassword(server, username, password, options, promise)
+    setGenericPassword(server, username, password, options, promise, CredentialMetadata.INTERNET)
   }
 
   @ReactMethod
@@ -440,41 +513,9 @@ class KeychainModule(reactContext: ReactApplicationContext) :
     promise.resolve(getSecurityLevel(useBiometry, usePasscode).name)
   }
 
-  private fun addCipherStorageToMap(cipherStorage: CipherStorage) {
+  @VisibleForTesting
+  internal fun addCipherStorageToMap(cipherStorage: CipherStorage) {
     cipherStorageMap[cipherStorage.getCipherStorageName()] = cipherStorage
-  }
-
-  /**
-   * Extract credentials from current storage. In case if current storage is not matching results
-   * set then executed migration.
-   */
-  @Throws(KeychainException::class, KeyStoreAccessException::class)
-  private suspend fun decryptCredentials(
-    alias: String,
-    current: CipherStorage,
-    resultSet: PrefsStorageBase.ResultSet,
-    promptInfo: PromptInfo
-  ): DecryptionResult {
-    val storageName = resultSet.cipherStorageName
-
-    // The encrypted data is encrypted using the current CipherStorage, so we just decrypt and
-    // return
-    if (storageName == current.getCipherStorageName()) {
-      return decryptToResult(alias, current, resultSet, promptInfo)
-    }
-
-    // The encrypted data is encrypted using an older CipherStorage, so we need to decrypt the data
-    // first,
-    // then encrypt it using the current CipherStorage, then store it again and return
-    val oldStorage =
-      getCipherStorageByName(storageName)
-        ?: throw KeyStoreAccessException(
-          "Wrong cipher storage name '$storageName' or cipher not available"
-        )
-
-    // decrypt using the older cipher storage
-    val decryptionResult = decryptToResult(alias, oldStorage, resultSet, promptInfo)
-    return decryptionResult
   }
 
   /** Try to decrypt with provided storage. */
@@ -506,15 +547,15 @@ class KeychainModule(reactContext: ReactApplicationContext) :
   /** Try to encrypt with provided storage. */
   @Throws(KeychainException::class)
   private suspend fun encryptToResult(
-    alias: String,
+    key: KeyForWrite,
     storage: CipherStorage,
     username: String,
     password: String,
     securityLevel: SecurityLevel,
-    promptInfo: PromptInfo
+    promptInfo: PromptInfo,
   ): CipherStorage.EncryptionResult {
     val handler = getInteractiveHandler(storage, promptInfo)
-    storage.encrypt(handler, alias, username, password, securityLevel)
+    storage.encrypt(handler, key, username, password, securityLevel)
     val error = handler.error
     if (error != null) {
       throw KeychainException(error.message, error)
@@ -532,43 +573,6 @@ class KeychainModule(reactContext: ReactApplicationContext) :
   ): ResultHandler {
     val reactContext = reactApplicationContext
     return ResultHandlerProvider.getHandler(reactContext, current, promptInfo)
-  }
-
-  /** Remove key from old storage and add it to the new storage. */
-  /* package */
-  @Throws(
-    KeyStoreAccessException::class,
-    KeychainException::class,
-    IllegalArgumentException::class
-  )
-  private suspend fun migrateCipherStorage(
-    service: String,
-    newCipherStorage: CipherStorage,
-    oldCipherStorage: CipherStorage,
-    decryptionResult: DecryptionResult,
-    promptInfo: PromptInfo
-  ) {
-
-    val username =
-      decryptionResult.username ?: throw IllegalArgumentException("Username cannot be null")
-    val password =
-      decryptionResult.password ?: throw IllegalArgumentException("Password cannot be null")
-    // don't allow to degrade security level when transferring, the new
-    // storage should be as safe as the old one.
-    val encryptionResult = encryptToResult(
-      service,
-      newCipherStorage,
-      username,
-      password,
-      decryptionResult.getSecurityLevel(),
-      promptInfo
-    )
-
-    // store the encryption result
-    prefsStorage.storeEncryptedEntry(service, encryptionResult)
-
-    // clean up the old cipher storage
-    oldCipherStorage.removeKey(service)
   }
 
   /**
@@ -751,19 +755,18 @@ class KeychainModule(reactContext: ReactApplicationContext) :
     }
 
     /** Extract user specified prompt info from options. */
-    private fun getPromptInfo(
+    internal fun getPromptInfo(
       options: ReadableMap?,
-      usePasscode: Boolean,
-      useBiometry: Boolean
+      authenticators: Int?
     ): PromptInfo {
       val promptInfoOptionsMap =
         if (options != null && options.hasKey(Maps.AUTH_PROMPT)) options.getMap(Maps.AUTH_PROMPT)
         else null
 
       val promptInfoBuilder = PromptInfo.Builder()
-      promptInfoOptionsMap?.getString(AuthPromptOptions.TITLE)?.let {
-        promptInfoBuilder.setTitle(it)
-      }
+      promptInfoBuilder.setTitle(
+        promptInfoOptionsMap?.getString(AuthPromptOptions.TITLE) ?: "Authenticate to retrieve secret"
+      )
       promptInfoOptionsMap?.getString(AuthPromptOptions.SUBTITLE)?.let {
         promptInfoBuilder.setSubtitle(it)
       }
@@ -771,28 +774,15 @@ class KeychainModule(reactContext: ReactApplicationContext) :
         promptInfoBuilder.setDescription(it)
       }
 
-      val allowedAuthenticators = when {
-        usePasscode && useBiometry ->
-          BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
-
-        usePasscode ->
-          BiometricManager.Authenticators.DEVICE_CREDENTIAL
-
-        useBiometry ->
-          BiometricManager.Authenticators.BIOMETRIC_STRONG
-
-        else ->
-          null
+      if (authenticators != null) {
+        promptInfoBuilder.setAllowedAuthenticators(authenticators)
       }
-
-      if (allowedAuthenticators != null) {
-        promptInfoBuilder.setAllowedAuthenticators(allowedAuthenticators)
-      }
-
-      if (!usePasscode) {
-        promptInfoOptionsMap?.getString(AuthPromptOptions.CANCEL)?.let {
-          promptInfoBuilder.setNegativeButtonText(it)
-        }
+      val allowsPasscode = authenticators != null &&
+        authenticators and BiometricManager.Authenticators.DEVICE_CREDENTIAL != 0
+      if (!allowsPasscode) {
+        promptInfoBuilder.setNegativeButtonText(
+          promptInfoOptionsMap?.getString(AuthPromptOptions.CANCEL) ?: "Cancel"
+        )
       }
 
       /* Bypass confirmation to avoid KeyStore unlock timeout being exceeded when using passive biometrics */
